@@ -1,6 +1,13 @@
 import { useState, useEffect } from 'react';
-import { X, Settings, RotateCcw, Check, Sparkles, Plus, Trash2 } from 'lucide-react';
-import { ChaptersSettings, DEFAULT_CHAPTERS, QuizMode, CategoryThemeColor } from '../types';
+import { X, Settings, RotateCcw, Check, Plus, Trash2 } from 'lucide-react';
+import {
+  ChaptersSettings,
+  DEFAULT_CHAPTERS,
+  QuizMode,
+  CategoryThemeColor,
+  CategoryAudience,
+  resolveCategoryAudience,
+} from '../types';
 import { playPopSound } from '../lib/sound';
 import { getChapterTheme } from '../lib/theme';
 
@@ -13,7 +20,11 @@ interface ChapterSettingsModalProps {
   onOpenCreateCategory?: () => void;
 }
 
-const EMOJI_SUGGESTIONS = ['🏖️', '⛄', '🎾', '🎓', '🎈', '🎏', '🚌', '🎒', '🏫', '🌸', '🍁', '☀️', '🎉', '🚀', '💡', '📚', '☕', '🏕️', '🍕', '🎮'];
+const EMOJI_SUGGESTIONS = [
+  '🏖️', '⛄', '🎓', '🏫', '🎈', '🎏', '🚌', '🎒',
+  '🌸', '🍁', '☀️', '🎉', '🚀', '💡', '📚', '☕',
+  '🏕️', '🍕', '🎮', '✨',
+];
 
 const THEME_OPTIONS: Array<{ key: CategoryThemeColor; label: string; bg: string }> = [
   { key: 'orange', label: '오렌지 (주말)', bg: 'bg-orange-500' },
@@ -24,6 +35,12 @@ const THEME_OPTIONS: Array<{ key: CategoryThemeColor; label: string; bg: string 
   { key: 'emerald', label: '에메랄드 그린', bg: 'bg-[#2A8255]' },
   { key: 'amber', label: '골드옐로우', bg: 'bg-amber-400' },
   { key: 'teal', label: '민트티얼', bg: 'bg-teal-600' },
+];
+
+const AUDIENCE_OPTIONS: Array<{ key: CategoryAudience; label: string; hint: string }> = [
+  { key: 'teacher', label: '🎓 교사·연수', hint: '선생님 / 성함 문구' },
+  { key: 'student', label: '🎒 학생·학급', hint: '학생 / 반 친구 문구' },
+  { key: 'general', label: '✨ 일반 참여자', hint: '중립 참여자 문구' },
 ];
 
 export function ChapterSettingsModal({
@@ -57,24 +74,25 @@ export function ChapterSettingsModal({
   const currentKey = formData[activeTab] ? activeTab : tabKeys[0] || 'summer';
   const currentConfig = formData[currentKey] || DEFAULT_CHAPTERS.summer;
   const currentTheme = getChapterTheme(currentConfig, currentKey);
+  const resolvedAudience = resolveCategoryAudience(currentConfig, currentKey);
   const isDefaultCategory = ['summer', 'winter', 'training'].includes(currentKey);
 
   const handleFieldChange = (field: keyof typeof currentConfig, value: unknown) => {
-    setFormData(prev => ({
+    setFormData((prev) => ({
       ...prev,
       [currentKey]: {
         ...prev[currentKey],
         [field]: value,
-      }
+      },
     }));
   };
 
   const handleResetToDefault = () => {
     playPopSound();
     if (DEFAULT_CHAPTERS[currentKey]) {
-      setFormData(prev => ({
+      setFormData((prev) => ({
         ...prev,
-        [currentKey]: { ...DEFAULT_CHAPTERS[currentKey] }
+        [currentKey]: { ...DEFAULT_CHAPTERS[currentKey] },
       }));
     }
   };
@@ -112,7 +130,7 @@ export function ChapterSettingsModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-fadeIn">
-      <div 
+      <div
         className="bg-white rounded-3xl sm:rounded-4xl border-4 sm:border-6 border-[#BAE6FD] shadow-[0_20px_0_0_#0EA5E9] w-full max-w-2xl overflow-hidden flex flex-col max-h-[92vh]"
         onClick={(e) => e.stopPropagation()}
       >
@@ -127,7 +145,7 @@ export function ChapterSettingsModal({
                 카테고리 & 챕터 상세 설정
               </h2>
               <p className="text-xs font-bold text-[#0369A1]/70">
-                각 활동 카테고리의 탭 이름, 퀴즈 대제목, 배지 및 소개 문구를 직접 수정하세요
+                저장 시 참여자 스마트폰 화면의 제목·배지·테마 색상도 실시간으로 동기화됩니다
               </p>
             </div>
           </div>
@@ -233,7 +251,7 @@ export function ChapterSettingsModal({
                   value={currentConfig.name}
                   onChange={(e) => handleFieldChange('name', e.target.value)}
                   className="w-full px-4 py-2.5 rounded-xl bg-slate-50 border-2 border-slate-300 text-sm font-black text-slate-800 focus:outline-hidden focus:border-sky-500 focus:bg-white transition-colors"
-                  placeholder="예: 여름방학, 주말 지낸 이야기"
+                  placeholder="예: 효림초 교사 연수, 주말 지낸 이야기"
                 />
               </div>
 
@@ -277,6 +295,33 @@ export function ChapterSettingsModal({
               </div>
             </div>
 
+            {/* Audience Selector */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-black text-slate-700">
+                참여 대상 (안내 문구 스타일)
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                {AUDIENCE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => {
+                      playPopSound();
+                      handleFieldChange('audience', opt.key);
+                    }}
+                    className={`p-2.5 rounded-xl border-2 text-left transition-all cursor-pointer ${
+                      resolvedAudience === opt.key
+                        ? 'border-slate-800 bg-slate-100 shadow-xs'
+                        : 'border-slate-200 hover:border-slate-300 bg-white'
+                    }`}
+                  >
+                    <div className="font-black text-xs text-slate-800">{opt.label}</div>
+                    <div className="text-[10px] font-bold text-slate-500 mt-0.5">{opt.hint}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {/* Quiz Main Title */}
             <div className="space-y-1.5">
               <label className="text-xs font-black text-slate-700">
@@ -287,7 +332,7 @@ export function ChapterSettingsModal({
                 value={currentConfig.title}
                 onChange={(e) => handleFieldChange('title', e.target.value)}
                 className="w-full px-4 py-2.5 rounded-xl bg-slate-50 border-2 border-slate-300 text-sm font-bold text-slate-800 focus:outline-hidden focus:border-sky-500 focus:bg-white transition-colors"
-                placeholder="예: 내 방학을 맞춰봐!, 나의 주말을 맞춰봐!"
+                placeholder="예: 효림초 쌤들 서로 얼마나 알고 있나요?"
               />
             </div>
 
@@ -302,7 +347,7 @@ export function ChapterSettingsModal({
                   value={currentConfig.badge}
                   onChange={(e) => handleFieldChange('badge', e.target.value)}
                   className="w-full px-4 py-2 rounded-xl bg-slate-50 border-2 border-slate-300 text-xs font-bold text-slate-800 focus:outline-hidden focus:border-sky-500 focus:bg-white"
-                  placeholder="예: 스피드 퀴즈, 주말 이야기 🎈"
+                  placeholder="예: 나는 누구일까요? 🚌"
                 />
               </div>
 
@@ -315,7 +360,7 @@ export function ChapterSettingsModal({
                   value={currentConfig.description}
                   onChange={(e) => handleFieldChange('description', e.target.value)}
                   className="w-full px-4 py-2 rounded-xl bg-slate-50 border-2 border-slate-300 text-xs font-bold text-slate-800 focus:outline-hidden focus:border-sky-500 focus:bg-white"
-                  placeholder="예: 초·중·고등학생을 위한 키워드 공유 퀴즈"
+                  placeholder="예: 나를 소개하는 키워드, 내가 경험한 일들을 적어보세요"
                 />
               </div>
             </div>
@@ -323,7 +368,7 @@ export function ChapterSettingsModal({
             {/* Theme Color Picker */}
             <div className="space-y-1.5">
               <label className="text-xs font-black text-slate-700">
-                테마 색상 스타일
+                테마 색상 스타일 (참여자 화면에도 동일 적용)
               </label>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 {THEME_OPTIONS.map((opt) => (
@@ -346,28 +391,30 @@ export function ChapterSettingsModal({
           </div>
 
           {/* Real-time Preview */}
-          <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200 space-y-2">
-            <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">
+          <div className={`rounded-2xl p-4 border-2 space-y-2 ${currentTheme.headerBg} ${currentTheme.headerBorder}`}>
+            <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">
               실제 화면 적용 미리보기
             </span>
             <div className="flex items-center gap-3">
-              <div className="w-12 h-12 rounded-2xl bg-white border-2 border-slate-200 flex items-center justify-center text-2xl shadow-xs">
+              <div className={`w-12 h-12 rounded-2xl border-2 border-white flex items-center justify-center text-2xl shadow-xs shrink-0 ${currentTheme.buttonActive}`}>
                 {currentConfig.emoji}
               </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="font-black text-base sm:text-lg text-[#0369A1]">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className={`font-black text-base sm:text-lg ${currentTheme.headingText}`}>
                     {currentConfig.title || '제목을 입력하세요'}
                   </span>
-                  <span className="px-2 py-0.5 rounded-full text-white text-[10px] font-bold bg-[#0EA5E9]">
-                    {currentConfig.badge || '뱃지'}
-                  </span>
+                  {Boolean(currentConfig.badge) && (
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${currentTheme.buttonActive}`}>
+                      {currentConfig.badge}
+                    </span>
+                  )}
                 </div>
-                <p className="text-xs text-slate-500 font-medium mt-0.5">
+                <p className={`text-xs opacity-75 font-medium mt-0.5 ${currentTheme.headingText}`}>
                   {currentConfig.description || '소개 문구'}
                 </p>
               </div>
-              <div className="ml-auto shrink-0 px-3 py-1 rounded-xl text-xs font-black bg-slate-100 text-slate-700 border border-slate-300">
+              <div className={`ml-auto shrink-0 px-3 py-1 rounded-xl text-xs font-black border ${currentTheme.pillBg} ${currentTheme.pillText} ${currentTheme.pillBorder}`}>
                 탭: {currentConfig.name} {currentConfig.emoji}
               </div>
             </div>
@@ -406,7 +453,7 @@ export function ChapterSettingsModal({
               }`}
             >
               <Check className="w-4 h-4" />
-              <span>{isSavedFeedback ? '저장 완료!' : '변경사항 저장하기'}</span>
+              <span>{isSavedFeedback ? '저장 및 동기화 완료!' : '변경사항 저장하기'}</span>
             </button>
           </div>
         </div>

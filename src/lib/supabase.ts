@@ -1,5 +1,11 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import { QuizResponse, VacationSeason } from '../types';
+import {
+  QuizResponse,
+  VacationSeason,
+  ChaptersSettings,
+  ChapterConfig,
+  resolveCategoryAudience,
+} from '../types';
 
 // ============================================================================
 // [필수 설정] 올바른 프로젝트 URL('fg')과 새로운 Publishable Key 반영
@@ -29,12 +35,133 @@ if (isSupabaseConfigured) {
 const LOCAL_STORAGE_KEY = 'vacation_quiz_responses_v1';
 const BROADCAST_CHANNEL_NAME = 'vacation_quiz_realtime_channel';
 
+// Reserved system row inside quiz_responses for cross-device ChaptersSettings sync (zero SQL migration needed)
+export const SYSTEM_CHAPTERS_ROW_ID = '00000000-0000-0000-0000-000000000001';
+const SYSTEM_CHAPTERS_STUDENT_NAME = '__SYSTEM_CHAPTERS_CONFIG__';
+const SYSTEM_CHAPTERS_MARKER = '__CHAPTERS_CONFIG_V1__';
+
+export function isSystemConfigRow(item: any): boolean {
+  if (!item || typeof item !== 'object') return false;
+  if (item.id === SYSTEM_CHAPTERS_ROW_ID) return true;
+  if (item.student_name === SYSTEM_CHAPTERS_STUDENT_NAME) return true;
+  if (Array.isArray(item.keywords) && item.keywords.includes(SYSTEM_CHAPTERS_MARKER)) return true;
+  return false;
+}
+
 let broadcastChannel: BroadcastChannel | null = null;
 if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
   try {
     broadcastChannel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
   } catch (e) {
     console.warn('BroadcastChannel not supported or failed:', e);
+  }
+}
+
+function sanitizeChaptersSettings(raw: ChaptersSettings): ChaptersSettings {
+  const sanitized: ChaptersSettings = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!value || typeof value !== 'object') continue;
+    const nextConfig: ChapterConfig = {
+      ...value,
+      id: value.id || key,
+    };
+    if (key === 'training' && nextConfig.badge?.includes('윔블던')) {
+      nextConfig.badge = '';
+    }
+    sanitized[key] = nextConfig;
+  }
+  return sanitized;
+}
+
+export async function fetchSharedChapters(): Promise<ChaptersSettings | null> {
+  if (!supabase) return null;
+
+  try {
+    const { data, error } = await supabase
+      .from('quiz_responses')
+      .select('id, student_name, keywords')
+      .eq('id', SYSTEM_CHAPTERS_ROW_ID)
+      .maybeSingle();
+
+    if (error || !data) {
+      return null;
+    }
+
+    const rawKeywords: string[] = Array.isArray(data.keywords) ? data.keywords : [];
+    const markerIndex = rawKeywords.indexOf(SYSTEM_CHAPTERS_MARKER);
+    const jsonPayload =
+      markerIndex !== -1 && typeof rawKeywords[markerIndex + 1] === 'string'
+        ? rawKeywords[markerIndex + 1]
+        : rawKeywords.find((k) => typeof k === 'string' && k.trim().startsWith('{'));
+
+    if (!jsonPayload) return null;
+
+    const parsed = JSON.parse(jsonPayload);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return sanitizeChaptersSettings(parsed as ChaptersSettings);
+    }
+    return null;
+  } catch (err) {
+    console.warn('Failed to fetch shared chapters from Supabase:', err);
+    return null;
+  }
+}
+
+export async function saveSharedChapters(chapters: ChaptersSettings): Promise<boolean> {
+  const sanitized = sanitizeChaptersSettings(chapters);
+
+  try {
+    broadcastChannel?.postMessage({ type: 'CHAPTERS_UPDATE', chapters: sanitized });
+  } catch {
+    // ignore
+  }
+
+  if (!supabase) return false;
+
+  const payloadKeywords = [SYSTEM_CHAPTERS_MARKER, JSON.stringify(sanitized)];
+
+  try {
+    const { error } = await supabase
+      .from('quiz_responses')
+      .upsert(
+        {
+          id: SYSTEM_CHAPTERS_ROW_ID,
+          student_name: SYSTEM_CHAPTERS_STUDENT_NAME,
+          keywords: payloadKeywords,
+          is_shown: true,
+          season: '__system__',
+        },
+        { onConflict: 'id' }
+      );
+
+    if (error) {
+      if (error.message && (error.message.includes('season') || error.code === '42703')) {
+        const { error: fallbackError } = await supabase
+          .from('quiz_responses')
+          .upsert(
+            {
+              id: SYSTEM_CHAPTERS_ROW_ID,
+              student_name: SYSTEM_CHAPTERS_STUDENT_NAME,
+              keywords: payloadKeywords,
+              is_shown: true,
+            },
+            { onConflict: 'id' }
+          );
+        if (fallbackError) {
+          console.warn('Supabase saveSharedChapters fallback error:', fallbackError.message);
+          return false;
+        }
+        return true;
+      }
+
+      console.warn('Supabase saveSharedChapters error:', error.message);
+      return false;
+    }
+
+    return true;
+  } catch (err) {
+    console.warn('Supabase saveSharedChapters exception:', err);
+    return false;
   }
 }
 
@@ -53,7 +180,11 @@ export function normalizeQuizResponse(item: any): QuizResponse {
 
   // 2. Filter out internal metadata tags from display keywords
   const cleanKeywords = rawKeywords.filter(
-    (k) => typeof k === 'string' && !k.startsWith('__SEASON:') && !k.startsWith('__META:')
+    (k) =>
+      typeof k === 'string' &&
+      !k.startsWith('__SEASON:') &&
+      !k.startsWith('__META:') &&
+      k !== SYSTEM_CHAPTERS_MARKER
   );
 
   return {
@@ -73,7 +204,7 @@ export function getLocalResponses(): QuizResponse[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
-      return parsed.map(normalizeQuizResponse);
+      return parsed.filter((item) => !isSystemConfigRow(item)).map(normalizeQuizResponse);
     }
     return [];
   } catch {
@@ -84,8 +215,9 @@ export function getLocalResponses(): QuizResponse[] {
 export function setLocalResponses(responses: QuizResponse[]): void {
   if (typeof window === 'undefined') return;
   try {
-    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(responses));
-    broadcastChannel?.postMessage({ type: 'UPDATE', responses });
+    const safeResponses = responses.filter((item) => !isSystemConfigRow(item));
+    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(safeResponses));
+    broadcastChannel?.postMessage({ type: 'UPDATE', responses: safeResponses });
   } catch (err) {
     console.error('Failed to save to localStorage:', err);
   }
@@ -105,7 +237,9 @@ export async function fetchQuizResponses(season?: VacationSeason): Promise<QuizR
         console.warn('Supabase fetch error, falling back to local:', error.message);
         allResponses = getLocalResponses();
       } else if (data && Array.isArray(data)) {
-        allResponses = data.map(normalizeQuizResponse);
+        allResponses = data
+          .filter((item) => !isSystemConfigRow(item))
+          .map(normalizeQuizResponse);
       }
     } catch (err) {
       console.warn('Supabase fetch exception, falling back to local:', err);
@@ -116,7 +250,7 @@ export async function fetchQuizResponses(season?: VacationSeason): Promise<QuizR
   }
 
   if (season) {
-    return allResponses.filter(r => (r.season || 'summer') === season);
+    return allResponses.filter((r) => (r.season || 'summer') === season);
   }
 
   return allResponses;
@@ -128,17 +262,20 @@ export async function submitQuizResponse(
   season: VacationSeason = 'summer'
 ): Promise<{ success: boolean; data?: QuizResponse; error?: string }> {
   const cleanName = studentName.trim();
-  const cleanKeywords = keywords.map(k => k.trim()).filter(k => k.length > 0);
+  const cleanKeywords = keywords.map((k) => k.trim()).filter((k) => k.length > 0);
 
   if (!cleanName) {
     return { success: false, error: '이름을 입력해주세요.' };
   }
-  if (cleanKeywords.length < 2) {
-    return { success: false, error: '키워드를 최소 2개 이상 입력해주세요.' };
+  if (cleanKeywords.length < 1) {
+    return { success: false, error: '키워드를 최소 1개 이상 입력해주세요.' };
   }
 
   const newRecord: QuizResponse = {
-    id: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `item-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+    id:
+      typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `item-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
     created_at: new Date().toISOString(),
     student_name: cleanName,
     keywords: cleanKeywords,
@@ -210,13 +347,15 @@ export async function submitQuizResponse(
 }
 
 export async function updateResponseSeason(id: string, newSeason: VacationSeason): Promise<boolean> {
+  if (id === SYSTEM_CHAPTERS_ROW_ID) return false;
+
   let target: QuizResponse | undefined;
   const current = getLocalResponses();
-  target = current.find(r => r.id === id);
+  target = current.find((r) => r.id === id);
 
   if (target) {
     const updatedRecord: QuizResponse = { ...target, season: newSeason };
-    const updatedList = current.map(item => item.id === id ? updatedRecord : item);
+    const updatedList = current.map((item) => (item.id === id ? updatedRecord : item));
     setLocalResponses(updatedList);
   }
 
@@ -224,14 +363,14 @@ export async function updateResponseSeason(id: string, newSeason: VacationSeason
     try {
       if (!target) {
         const { data } = await supabase.from('quiz_responses').select('*').eq('id', id).single();
-        if (data) {
+        if (data && !isSystemConfigRow(data)) {
           target = normalizeQuizResponse(data);
         }
       }
 
       if (target) {
         const cleanKeywords = target.keywords.filter(
-          k => typeof k === 'string' && !k.startsWith('__SEASON:') && !k.startsWith('__META:')
+          (k) => typeof k === 'string' && !k.startsWith('__SEASON:') && !k.startsWith('__META:')
         );
         const dbKeywords = [...cleanKeywords, `__SEASON:${newSeason}__`];
 
@@ -267,7 +406,7 @@ export async function moveAllResponsesToSeason(
   toSeason: VacationSeason
 ): Promise<number> {
   const current = getLocalResponses();
-  const toMove = current.filter(r => (r.season || 'summer') === fromSeason);
+  const toMove = current.filter((r) => (r.season || 'summer') === fromSeason);
 
   for (const item of toMove) {
     await updateResponseSeason(item.id, toSeason);
@@ -279,8 +418,9 @@ export async function moveAllResponsesToSeason(
       const { data } = await supabase.from('quiz_responses').select('*');
       if (data && Array.isArray(data)) {
         for (const raw of data) {
+          if (isSystemConfigRow(raw)) continue;
           const norm = normalizeQuizResponse(raw);
-          if (norm.season === fromSeason && !toMove.some(m => m.id === norm.id)) {
+          if (norm.season === fromSeason && !toMove.some((m) => m.id === norm.id)) {
             await updateResponseSeason(norm.id, toSeason);
           }
         }
@@ -294,6 +434,8 @@ export async function moveAllResponsesToSeason(
 }
 
 export async function markResponseAsShown(id: string, isShown = true): Promise<boolean> {
+  if (id === SYSTEM_CHAPTERS_ROW_ID) return false;
+
   if (supabase) {
     try {
       const { error } = await supabase
@@ -310,12 +452,14 @@ export async function markResponseAsShown(id: string, isShown = true): Promise<b
   }
 
   const current = getLocalResponses();
-  const updated = current.map(item => (item.id === id ? { ...item, is_shown: isShown } : item));
+  const updated = current.map((item) => (item.id === id ? { ...item, is_shown: isShown } : item));
   setLocalResponses(updated);
   return true;
 }
 
 export async function deleteSingleResponse(id: string): Promise<boolean> {
+  if (id === SYSTEM_CHAPTERS_ROW_ID) return false;
+
   // 1. Delete from Supabase by exact ID (primary key)
   if (supabase) {
     try {
@@ -334,35 +478,44 @@ export async function deleteSingleResponse(id: string): Promise<boolean> {
 
   // 2. Delete from local storage
   const current = getLocalResponses();
-  const remaining = current.filter(item => item.id !== id);
+  const remaining = current.filter((item) => item.id !== id);
   setLocalResponses(remaining);
   return true;
 }
 
 export async function deleteAllResponses(season?: VacationSeason): Promise<boolean> {
   const current = getLocalResponses();
-  const targets = season
-    ? current.filter(item => (item.season || 'summer') === season)
-    : current;
-  const targetIds = targets.map(t => t.id);
 
   if (supabase) {
     try {
-      if (season && targetIds.length > 0) {
-        // Delete by IDs to guarantee success even if 'season' column does not exist in Supabase!
-        const { error } = await supabase
-          .from('quiz_responses')
-          .delete()
-          .in('id', targetIds);
+      if (season) {
+        // Fetch live rows for that season so records submitted from other devices are also removed,
+        // while strictly protecting SYSTEM_CHAPTERS_ROW_ID!
+        const liveResponses = await fetchQuizResponses(season);
+        const liveIds = liveResponses
+          .map((item) => item.id)
+          .filter((id) => id !== SYSTEM_CHAPTERS_ROW_ID);
+        const localIds = current
+          .filter((item) => (item.season || 'summer') === season)
+          .map((item) => item.id)
+          .filter((id) => id !== SYSTEM_CHAPTERS_ROW_ID);
+        const targetIds = Array.from(new Set([...liveIds, ...localIds]));
 
-        if (error) {
-          console.warn('Supabase delete by IDs error:', error.message);
+        if (targetIds.length > 0) {
+          const { error } = await supabase
+            .from('quiz_responses')
+            .delete()
+            .in('id', targetIds);
+
+          if (error) {
+            console.warn('Supabase delete by IDs error:', error.message);
+          }
         }
-      } else if (!season) {
+      } else {
         const { error } = await supabase
           .from('quiz_responses')
           .delete()
-          .neq('id', '00000000-0000-0000-0000-000000000000');
+          .neq('id', SYSTEM_CHAPTERS_ROW_ID);
 
         if (error) {
           console.warn('Supabase delete error:', error.message);
@@ -374,7 +527,7 @@ export async function deleteAllResponses(season?: VacationSeason): Promise<boole
   }
 
   if (season) {
-    const remaining = current.filter(item => (item.season || 'summer') !== season);
+    const remaining = current.filter((item) => (item.season || 'summer') !== season);
     setLocalResponses(remaining);
   } else {
     setLocalResponses([]);
@@ -386,15 +539,22 @@ export async function resetShownStatusAll(season?: VacationSeason): Promise<bool
   if (supabase) {
     try {
       if (season) {
-        await supabase
-          .from('quiz_responses')
-          .update({ is_shown: false })
-          .eq('season', season);
+        const liveResponses = await fetchQuizResponses(season);
+        const targetIds = liveResponses
+          .map((item) => item.id)
+          .filter((id) => id !== SYSTEM_CHAPTERS_ROW_ID);
+
+        if (targetIds.length > 0) {
+          await supabase
+            .from('quiz_responses')
+            .update({ is_shown: false })
+            .in('id', targetIds);
+        }
       } else {
         await supabase
           .from('quiz_responses')
           .update({ is_shown: false })
-          .neq('id', '00000000-0000-0000-0000-000000000000');
+          .neq('id', SYSTEM_CHAPTERS_ROW_ID);
       }
     } catch (err) {
       console.warn('Supabase reset status exception:', err);
@@ -402,7 +562,7 @@ export async function resetShownStatusAll(season?: VacationSeason): Promise<bool
   }
 
   const current = getLocalResponses();
-  const updated = current.map(item => {
+  const updated = current.map((item) => {
     if (!season || (item.season || 'summer') === season) {
       return { ...item, is_shown: false };
     }
@@ -412,7 +572,10 @@ export async function resetShownStatusAll(season?: VacationSeason): Promise<bool
   return true;
 }
 
-export async function seedSampleResponses(season: VacationSeason = 'summer'): Promise<QuizResponse[]> {
+export async function seedSampleResponses(
+  season: VacationSeason = 'summer',
+  chapter?: ChapterConfig
+): Promise<QuizResponse[]> {
   const summerSamples: Array<{ name: string; keywords: string[] }> = [
     { name: '김지우', keywords: ['강원도 계곡 물놀이', '마라탕 2단계', '엔트리 게임 만들기'] },
     { name: '이하준', keywords: ['비행기 타고 일본 여행', '메론소다', '포켓몬 카드 수집'] },
@@ -440,7 +603,25 @@ export async function seedSampleResponses(season: VacationSeason = 'summer'): Pr
     { name: '강선생님 (1학년)', keywords: ['수영 접영 마스터', '마라탕 3단계 도전', '도서관 소설 20권 독파'] },
   ];
 
-  const samples = season === 'winter' ? winterSamples : season === 'training' ? trainingSamples : summerSamples;
+  const generalSamples: Array<{ name: string; keywords: string[] }> = [
+    { name: '김민수', keywords: ['주말 베이커리 빵지순례', '아이스 아메리카노 필수', '반려견과 공원 산책'] },
+    { name: '이서연', keywords: ['넷플릭스 추리 드라마', '사진 찍기 취미', '즉흥 기차 여행'] },
+    { name: '박준호', keywords: ['매운 떡볶이 마니아', '배드민턴 동호회', '새벽 러닝 5km'] },
+    { name: '최유진', keywords: ['보드게임 우승 단골', '식물 키우기 초보', '주말 브런치 카페'] },
+    { name: '정현우', keywords: ['기타 코드 독학 중', '캠핑 불멍 힐링', '맛집 지도 수집가'] },
+    { name: '강지민', keywords: ['전시회 혼자 관람', '요리 레시피 도전', '하루 만보 걷기'] },
+  ];
+
+  const audience = resolveCategoryAudience(chapter, season);
+  const samples =
+    audience === 'teacher'
+      ? trainingSamples
+      : season === 'winter'
+      ? winterSamples
+      : season === 'summer'
+      ? summerSamples
+      : generalSamples;
+
   const results: QuizResponse[] = [];
 
   for (const s of samples) {
@@ -454,11 +635,14 @@ export async function seedSampleResponses(season: VacationSeason = 'summer'): Pr
 }
 
 export function subscribeToQuizChanges(
-  onUpdate: () => void
+  onUpdate: () => void,
+  onChaptersUpdate?: () => void
 ): () => void {
   const handleBroadcast = (event: MessageEvent) => {
     if (event.data?.type === 'UPDATE') {
       onUpdate();
+    } else if (event.data?.type === 'CHAPTERS_UPDATE') {
+      onChaptersUpdate?.();
     }
   };
 
@@ -486,8 +670,13 @@ export function subscribeToQuizChanges(
             schema: 'public',
             table: 'quiz_responses',
           },
-          () => {
-            onUpdate();
+          (payload) => {
+            const changedId = (payload.new as any)?.id || (payload.old as any)?.id;
+            if (changedId === SYSTEM_CHAPTERS_ROW_ID) {
+              onChaptersUpdate?.();
+            } else {
+              onUpdate();
+            }
           }
         )
         .subscribe();
@@ -507,7 +696,6 @@ export function subscribeToQuizChanges(
   };
 }
 
-// 이 부분이 빠져서 에러가 났습니다. 다시 복구 완료!
 export const SUPABASE_SQL_SCHEMA = `-- 1. quiz_responses 테이블 생성
 CREATE TABLE quiz_responses (
   id UUID DEFAULT gen_random_uuid() PRIMARY KEY,

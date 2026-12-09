@@ -1,8 +1,13 @@
 import { useState, useMemo, type FormEvent } from 'react';
-import { Sparkles, CheckCircle2, Send, Edit3, Tag, Snowflake, Sun, GraduationCap, Plus, Minus, Trash2, Sliders } from 'lucide-react';
+import { Sparkles, CheckCircle2, Send, Edit3, Tag, GraduationCap, Plus, Minus, Trash2 } from 'lucide-react';
 import { submitQuizResponse } from '../lib/supabase';
 import { playPopSound } from '../lib/sound';
-import { VacationSeason, ChapterConfig, DEFAULT_CHAPTERS } from '../types';
+import {
+  VacationSeason,
+  ChapterConfig,
+  getFallbackChapterConfig,
+  resolveCategoryAudience,
+} from '../types';
 import { getChapterTheme } from '../lib/theme';
 
 const SUMMER_TAGS = [
@@ -33,6 +38,36 @@ const WEEKEND_TAGS = [
   '📚 만화 카페 독서',
   '⚽ 축구·배드민턴',
   '🥐 베이커리 빵지순례',
+];
+
+const TRIP_TAGS = [
+  '🚌 버스 뒷자리 노래방',
+  '📸 인생샷 사진 찍기',
+  '🎢 놀이기구 3번 타기',
+  '🍿 휴게소 소떡소떡',
+  '🌙 밤새 친구들과 수다',
+  '🏛️ 박물관·전시 관람',
+  '🍖 바베큐 파티',
+  '🎁 기념품 쇼핑',
+  '🌊 바다·산책 힐링',
+  '🎤 장기자랑 무대',
+  '🍦 지역 맛집 투어',
+  '🚶 하루 2만보 걷기',
+];
+
+const GENERAL_INTRO_TAGS = [
+  '☕ 아이스 아메리카노 필수',
+  '🥐 빵지순례 마니아',
+  '🎬 넷플릭스 정주행',
+  '🏃 러닝·산책 좋아함',
+  '🐶 반려동물 집사',
+  '✈️ 즉흥 여행 좋아함',
+  '📚 독서·전시 관람',
+  '🍲 매운 음식 최애',
+  '🎵 음악 듣며 힐링',
+  '⛺ 캠핑·차박 취미',
+  '🎮 보드게임·게임 좋아함',
+  '📸 사진 찍기 취미',
 ];
 
 const WINTER_TAGS = [
@@ -73,46 +108,65 @@ interface StudentFormProps {
   onBackToTeacher?: () => void;
   season?: VacationSeason;
   onToggleSeason?: (newSeason: VacationSeason) => void;
+  availableSeasons?: string[];
   initialKeywordCount?: number;
   onKeywordCountChange?: (count: number) => void;
   chapter?: ChapterConfig;
+  isDirectParticipant?: boolean;
 }
 
-export function StudentForm({ 
-  onBackToTeacher, 
-  season = 'summer', 
+export function StudentForm({
+  onBackToTeacher,
+  season = 'summer',
   onToggleSeason,
+  availableSeasons = ['summer', 'winter', 'training'],
   initialKeywordCount = 3,
   onKeywordCountChange,
   chapter,
+  isDirectParticipant = false,
 }: StudentFormProps) {
-  // Always inspect URL query string first: ?season=... or ?mode=... takes top precedence on student devices!
+  // On direct QR links, always lock onto the URL season; in presenter preview, follow active season prop
   const effectiveSeason = useMemo<VacationSeason>(() => {
-    if (typeof window !== 'undefined') {
+    if (isDirectParticipant && typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const urlSeason = params.get('season') || params.get('mode');
       if (urlSeason) return urlSeason;
     }
     return season || 'summer';
-  }, [season]);
+  }, [season, isDirectParticipant]);
 
-  const isWinter = effectiveSeason === 'winter';
-  const isTraining = effectiveSeason === 'training';
-  const currentChapter = chapter || DEFAULT_CHAPTERS[effectiveSeason] || {
-    name: effectiveSeason,
-    emoji: '✨',
-    title: '퀴즈를 맞춰봐!',
-    badge: '활동',
-    description: '',
-  };
+  const currentChapter = chapter || getFallbackChapterConfig(effectiveSeason);
   const currentTheme = getChapterTheme(currentChapter, effectiveSeason);
-  const popularTags = isTraining 
-    ? TEACHER_TRAINING_TAGS 
-    : isWinter 
-    ? WINTER_TAGS 
-    : (effectiveSeason.includes('weekend') || effectiveSeason.includes('holiday') || currentChapter.name.includes('주말') || currentChapter.name.includes('연휴'))
+  const audience = resolveCategoryAudience(currentChapter, effectiveSeason);
+  const isTeacherAudience = audience === 'teacher';
+  const isStudentAudience = audience === 'student';
+
+  const isWinterVacation =
+    effectiveSeason === 'winter' || currentChapter.name.includes('겨울방학');
+  const isSummerVacation =
+    effectiveSeason === 'summer' || currentChapter.name.includes('여름방학');
+  const isWeekendOrHoliday =
+    effectiveSeason.includes('weekend') ||
+    effectiveSeason.includes('holiday') ||
+    currentChapter.name.includes('주말') ||
+    currentChapter.name.includes('연휴');
+  const isTripCategory =
+    !isTeacherAudience &&
+    (effectiveSeason.includes('trip') ||
+      currentChapter.name.includes('체험') ||
+      currentChapter.name.includes('여행'));
+
+  const popularTags = isTeacherAudience
+    ? TEACHER_TRAINING_TAGS
+    : isWinterVacation
+    ? WINTER_TAGS
+    : isSummerVacation
+    ? SUMMER_TAGS
+    : isWeekendOrHoliday
     ? WEEKEND_TAGS
-    : SUMMER_TAGS;
+    : isTripCategory
+    ? TRIP_TAGS
+    : GENERAL_INTRO_TAGS;
 
   // Determine starting question/keyword count from URL query (?count= or ?keywords=), prop, or fallback 3
   const [keywords, setKeywords] = useState<string[]>(() => {
@@ -135,7 +189,7 @@ export function StudentForm({
   const [errorMsg, setErrorMsg] = useState('');
 
   const handleKeywordChange = (index: number, value: string) => {
-    setKeywords(prev => {
+    setKeywords((prev) => {
       const next = [...prev];
       next[index] = value;
       return next;
@@ -145,7 +199,7 @@ export function StudentForm({
   const handleSetCount = (newCount: number) => {
     const safeCount = Math.max(1, Math.min(8, newCount));
     playPopSound();
-    setKeywords(prev => {
+    setKeywords((prev) => {
       if (prev.length === safeCount) return prev;
       if (prev.length < safeCount) {
         const added = Array.from({ length: safeCount - prev.length }, () => '');
@@ -161,7 +215,7 @@ export function StudentForm({
   const handleAddKeywordSlot = () => {
     if (keywords.length >= 8) return;
     playPopSound();
-    setKeywords(prev => [...prev, '']);
+    setKeywords((prev) => [...prev, '']);
     if (onKeywordCountChange) {
       onKeywordCountChange(keywords.length + 1);
     }
@@ -170,25 +224,25 @@ export function StudentForm({
   const handleRemoveKeywordSlot = (index: number) => {
     if (keywords.length <= 1) return;
     playPopSound();
-    setKeywords(prev => prev.filter((_, i) => i !== index));
+    setKeywords((prev) => prev.filter((_, i) => i !== index));
     if (onKeywordCountChange) {
       onKeywordCountChange(keywords.length - 1);
     }
   };
 
   const getPlaceholder = (idx: number) => {
-    if (isTraining) {
+    if (isTeacherAudience) {
       const placeholders = [
         '예: 주말 10km 마라톤 완주',
         '예: 1일 3아메리카노 수혈',
         '예: 베란다 방울토마토 수확',
         '예: 생성형 AI 수업 적용',
-        '예: 닌텐도 젤다 엔딩 봄',
-        '예: 직무연수 60시간 이수',
+        '예: 전국 빵지순례 5곳 방문',
+        '예: 매일 아침 모닝 요가',
       ];
       return placeholders[idx % placeholders.length];
     }
-    if (isWinter) {
+    if (isWinterVacation) {
       const placeholders = [
         '예: 비발디파크 눈썰매 타기',
         '예: 슈크림 붕어빵 5개 순삭',
@@ -199,13 +253,46 @@ export function StudentForm({
       ];
       return placeholders[idx % placeholders.length];
     }
+    if (isSummerVacation) {
+      const placeholders = [
+        '예: 강원도 계곡 물놀이',
+        '예: 마라탕 2단계 완탕',
+        '예: 12시까지 늦잠 꿀잠',
+        '예: 엔트리 점프 게임 개발',
+        '예: 제주도 비행기 여행',
+        '예: 친구들과 복숭아 빙수',
+      ];
+      return placeholders[idx % placeholders.length];
+    }
+    if (isWeekendOrHoliday) {
+      const placeholders = [
+        '예: 주말 늦잠 푹 자기',
+        '예: 가족과 맛있는 외식',
+        '예: 한강 공원 자전거 라이딩',
+        '예: 보고 싶던 영화 정주행',
+        '예: 예쁜 카페 디저트 투어',
+        '예: 반려견과 산책하기',
+      ];
+      return placeholders[idx % placeholders.length];
+    }
+    if (isTripCategory) {
+      const placeholders = [
+        '예: 휴게소 소떡소떡 먹기',
+        '예: 놀이기구 3번 연속 탑승',
+        '예: 버스에서 친구들과 노래',
+        '예: 멋진 풍경 인생샷 남기기',
+        '예: 밤새 방에서 수다 떨기',
+        '예: 기념품 가게 구경하기',
+      ];
+      return placeholders[idx % placeholders.length];
+    }
     const placeholders = [
-      '예: 강원도 계곡 물놀이',
-      '예: 마라탕 2단계 완탕',
-      '예: 12시까지 늦잠 꿀잠',
-      '예: 엔트리 점프 게임 개발',
-      '예: 제주도 비행기 여행',
-      '예: 친구들과 복숭아 빙수',
+      '예: 나를 표현하는 취미나 특기',
+      '예: 최근에 가장 기억에 남는 일',
+      '예: 내가 제일 좋아하는 음식',
+      '예: 요즘 푹 빠져 있는 관심사',
+      '예: 잊지 못할 여행이나 경험',
+      '예: 주변 사람들이 아는 내 별명',
     ];
     return placeholders[idx % placeholders.length];
   };
@@ -213,19 +300,17 @@ export function StudentForm({
   const handleAddTag = (tagWithEmoji: string) => {
     // strip leading emoji
     const cleanText = tagWithEmoji.replace(/^[^\s]+\s*/, '');
-    
+
     // Find first empty slot
-    const emptyIndex = keywords.findIndex(k => !k.trim());
+    const emptyIndex = keywords.findIndex((k) => !k.trim());
     if (emptyIndex !== -1) {
       handleKeywordChange(emptyIndex, cleanText);
     } else if (keywords.length < 8) {
-      // Automatically add new slot if all filled
-      setKeywords(prev => [...prev, cleanText]);
+      setKeywords((prev) => [...prev, cleanText]);
       if (onKeywordCountChange) {
         onKeywordCountChange(keywords.length + 1);
       }
     } else {
-      // Replace last slot if at max
       handleKeywordChange(keywords.length - 1, cleanText);
     }
     playPopSound();
@@ -236,18 +321,22 @@ export function StudentForm({
     setErrorMsg('');
 
     const rawKeywords = keywords
-      .map(k => k.trim())
-      .filter(k => k.length > 0);
+      .map((k) => k.trim())
+      .filter((k) => k.length > 0);
 
     if (!name.trim()) {
-      setErrorMsg(isTraining ? '정답 확인을 위해 성함(소속)을 입력해주세요!' : '정답 확인을 위해 이름을 꼭 입력해주세요!');
+      setErrorMsg(
+        isTeacherAudience
+          ? '정답 확인을 위해 성함(소속)을 입력해주세요!'
+          : '정답 확인을 위해 이름을 꼭 입력해주세요!'
+      );
       return;
     }
 
     if (rawKeywords.length === 0) {
       setErrorMsg(
-        isTraining
-          ? '최근 경험 키워드를 최소 1개 이상 입력해주세요!'
+        isTeacherAudience
+          ? '키워드를 최소 1개 이상 입력해주세요!'
           : `${currentChapter.name} 키워드를 최소 1개 이상 입력해주세요!`
       );
       return;
@@ -281,51 +370,69 @@ export function StudentForm({
   };
 
   const toggleNextSeason = () => {
-    if (!onToggleSeason) return;
-    const nextSeason: VacationSeason = season === 'summer' ? 'winter' : season === 'winter' ? 'training' : 'summer';
+    if (!onToggleSeason || availableSeasons.length <= 1) return;
+    const idx = availableSeasons.indexOf(effectiveSeason);
+    const nextSeason = availableSeasons[(idx + 1) % availableSeasons.length] || availableSeasons[0];
     onToggleSeason(nextSeason);
   };
 
+  const successTitle = isTeacherAudience
+    ? '선생님 키워드 제출 완료! 🎉'
+    : isWinterVacation
+    ? '겨울방학 키워드 제출 완료! ⛄'
+    : isSummerVacation
+    ? '여름방학 키워드 제출 완료! 🏖️'
+    : `${currentChapter.name} 키워드 제출 완료! ${currentChapter.emoji}`;
+
+  const successSubtitle = isTeacherAudience
+    ? '연수 진행 화면에 실시간으로 등록되었습니다.'
+    : isStudentAudience
+    ? '선생님 전자칠판 화면에 실시간으로 등록되었습니다.'
+    : '진행자 화면에 실시간으로 등록되었습니다.';
+
   return (
-    <div className="max-w-2xl mx-auto w-full px-2 sm:px-4 animate-fadeIn select-none">
-      {/* Student/Teacher Participant Form Box */}
-      <div 
-        className={`bg-white rounded-[40px] sm:rounded-[48px] shadow-[0_20px_0_0_#0EA5E9] border-6 sm:border-8 overflow-hidden transition-all ${currentTheme.cardBorder}`}
+    <div className="max-w-2xl mx-auto w-full px-1 sm:px-4 animate-fadeIn select-none">
+      {/* Participant Form Box */}
+      <div
+        className={`bg-white rounded-[36px] sm:rounded-[48px] border-6 sm:border-8 overflow-hidden transition-all ${currentTheme.cardBorder} ${currentTheme.cardShadow}`}
       >
         {/* Header Ribbon */}
-        <div 
-          className={`p-6 sm:p-8 text-center relative border-b-4 ${currentTheme.headerBg} ${currentTheme.headerBorder}`}
+        <div
+          className={`p-5 sm:p-8 text-center relative border-b-4 ${currentTheme.headerBg} ${currentTheme.headerBorder}`}
         >
-          {/* Season Indicator & Quick Toggle */}
-          {onToggleSeason && (
-            <div className="absolute top-4 right-4">
+          {/* Non-overlapping Pill Row */}
+          <div className="flex flex-wrap items-center justify-center gap-2 mb-3">
+            <div className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full font-black text-xs ${currentTheme.buttonActive}`}>
+              {isTeacherAudience ? <GraduationCap className="w-3.5 h-3.5" /> : <Sparkles className="w-3.5 h-3.5" />}
+              <span>
+                {isTeacherAudience ? '선생님 참여 화면' : '참여자 작성 화면'} ({currentChapter.name} {currentChapter.emoji})
+              </span>
+            </div>
+
+            {!isDirectParticipant && onToggleSeason && availableSeasons.length > 1 && (
               <button
                 type="button"
                 onClick={toggleNextSeason}
-                className={`px-3 py-1 rounded-xl text-xs font-black border transition-all flex items-center gap-1 shadow-xs cursor-pointer ${currentTheme.pillBg} ${currentTheme.pillText} ${currentTheme.pillBorder} hover:opacity-80`}
+                className={`px-3 py-1 rounded-full text-xs font-black border transition-all flex items-center gap-1 shadow-xs cursor-pointer ${currentTheme.pillBg} ${currentTheme.pillText} ${currentTheme.pillBorder} hover:opacity-80`}
                 title="다른 활동 카테고리로 전환"
               >
-                <span>{currentChapter.emoji} {currentChapter.name} 모드</span>
+                <span>다른 카테고리 미리보기</span>
               </button>
-            </div>
-          )}
-
-          <div className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-white font-black text-xs mb-3 ${currentTheme.buttonActive}`}>
-            {isTraining ? <GraduationCap className="w-3.5 h-3.5" /> : <Sparkles className="w-3.5 h-3.5" />}
-            <span>
-              {isTraining ? '선생님 참여 화면' : '참여자 작성 화면'} ({currentChapter.name} {currentChapter.emoji})
-            </span>
+            )}
           </div>
-          <h1 className="text-3xl sm:text-4xl font-black text-[#0369A1] tracking-tight">
+
+          <h1 className={`text-2xl sm:text-4xl font-black tracking-tight ${currentTheme.headingText}`}>
             {currentChapter.title} {currentChapter.emoji}
           </h1>
-          <p className="text-xs sm:text-sm font-bold text-[#0369A1]/70 mt-2 max-w-md mx-auto">
-            {currentChapter.description}
-          </p>
+          {Boolean(currentChapter.description) && (
+            <p className={`text-xs sm:text-sm font-bold opacity-75 mt-2 max-w-md mx-auto ${currentTheme.headingText}`}>
+              {currentChapter.description}
+            </p>
+          )}
         </div>
 
         {/* Content Body */}
-        <div className="p-6 sm:p-10 space-y-8">
+        <div className="p-5 sm:p-10 space-y-8">
           {isSubmitted && submittedData ? (
             /* Success View */
             <div id="student-success-card" className="space-y-6 text-center py-4 animate-scaleUp">
@@ -335,32 +442,30 @@ export function StudentForm({
 
               <div className="space-y-2">
                 <h2 className="text-2xl sm:text-3xl font-black text-slate-900">
-                  {isTraining 
-                    ? '선생님 경험 키워드 제출 완료! 🎓🎉' 
-                    : isWinter 
-                    ? '겨울방학 키워드 제출 완료! ⛄' 
-                    : '방학 키워드 제출 완료! 🎉'}
+                  {successTitle}
                 </h2>
                 <p className="text-slate-600 text-sm font-bold">
-                  {isTraining ? '연수실 화면에 실시간으로 등록되었습니다.' : '선생님 전자칠판 화면에 실시간으로 등록되었습니다.'}
+                  {successSubtitle}
                 </p>
               </div>
 
               {/* Summary of submitted keywords */}
-              <div className="bg-[#F0F9FF] rounded-3xl p-6 border-4 border-[#BAE6FD] text-left space-y-3">
-                <div className="flex items-center justify-between text-xs font-bold text-slate-500 pb-2 border-b border-[#BAE6FD]">
-                  <span>{isTraining ? '제출자 성함' : '제출자 이름'}</span>
-                  <span className="font-black text-[#0369A1] text-base">{submittedData.name}</span>
+              <div className={`rounded-3xl p-5 sm:p-6 border-4 text-left space-y-3 ${currentTheme.surfaceBg} ${currentTheme.surfaceBorder}`}>
+                <div className={`flex items-center justify-between text-xs font-bold text-slate-500 pb-2 border-b ${currentTheme.surfaceBorder}`}>
+                  <span>{isTeacherAudience ? '제출자 성함' : '제출자 이름'}</span>
+                  <span className={`font-black text-base ${currentTheme.headingText}`}>{submittedData.name}</span>
                 </div>
                 <div className="space-y-1.5 pt-1">
-                  <div className="text-xs font-black text-[#0369A1]">
-                    {isTraining ? '내가 제출한 경험 키워드' : `내가 제출한 ${isWinter ? '겨울방학' : '방학'} 키워드`}
+                  <div className={`text-xs font-black ${currentTheme.headingText}`}>
+                    {isTeacherAudience
+                      ? '내가 제출한 키워드'
+                      : `내가 제출한 ${currentChapter.name} 키워드`}
                   </div>
                   <div className="flex flex-wrap gap-2">
                     {submittedData.keywords.map((kw, idx) => (
                       <span
                         key={idx}
-                        className="px-3.5 py-1.5 rounded-xl bg-white border-2 border-[#0EA5E9] text-[#0369A1] font-black text-sm shadow-[0_2px_0_0_#BAE6FD]"
+                        className={`px-3.5 py-1.5 rounded-xl bg-white border-2 font-black text-sm ${currentTheme.surfaceBorder} ${currentTheme.headingText} ${currentTheme.chipShadow}`}
                       >
                         #{kw}
                       </span>
@@ -374,10 +479,10 @@ export function StudentForm({
                   id="student-edit-new-button"
                   type="button"
                   onClick={handleResetForNew}
-                  className="py-3.5 px-6 rounded-2xl bg-white hover:bg-slate-50 text-[#0369A1] font-black text-sm border-2 border-[#BAE6FD] shadow-[0_4px_0_0_#BAE6FD] flex items-center justify-center gap-2 cursor-pointer"
+                  className={`py-3.5 px-6 rounded-2xl bg-white hover:bg-slate-50 font-black text-sm border-2 flex items-center justify-center gap-2 cursor-pointer ${currentTheme.headingText} ${currentTheme.surfaceBorder} ${currentTheme.chipShadow}`}
                 >
                   <Edit3 className="w-4 h-4" />
-                  <span>다시 작성하거나 수정하기</span>
+                  <span>다시 작성하거나 추가 제출하기</span>
                 </button>
 
                 {onBackToTeacher && (
@@ -386,7 +491,7 @@ export function StudentForm({
                     onClick={onBackToTeacher}
                     className="py-3.5 px-6 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-black text-sm border border-slate-300 cursor-pointer"
                   >
-                    {isTraining ? '연수 진행 화면으로 돌아가기' : '선생님 화면으로 돌아가기'}
+                    {isTeacherAudience ? '연수 진행 화면으로 돌아가기' : '진행자 화면으로 돌아가기'}
                   </button>
                 )}
               </div>
@@ -395,7 +500,7 @@ export function StudentForm({
             /* Input Form */
             <form onSubmit={handleSubmit} className="space-y-6">
               {errorMsg && (
-                <div 
+                <div
                   id="student-error-banner"
                   className="p-4 rounded-2xl bg-rose-50 border-2 border-rose-300 text-rose-800 text-sm font-black flex items-center gap-2 animate-shake"
                 >
@@ -406,18 +511,30 @@ export function StudentForm({
 
               {/* Name Field */}
               <div className="space-y-2">
-                <label className="block text-sm sm:text-base font-black text-[#0369A1] flex items-center gap-1.5">
-                  <span>{isTraining ? '1. 성함 (또는 학년/과목과 성함)' : '1. 내 이름 (또는 번호와 이름)'}</span>
+                <label className={`block text-sm sm:text-base font-black flex items-center gap-1.5 ${currentTheme.headingText}`}>
+                  <span>
+                    {isTeacherAudience
+                      ? '1. 성함 (또는 학년/과목과 성함)'
+                      : isStudentAudience
+                      ? '1. 내 이름 (또는 번호와 이름)'
+                      : '1. 내 이름 (또는 별명)'}
+                  </span>
                   <span className="text-rose-500">*</span>
                 </label>
                 <input
                   id="student-name-input"
                   type="text"
                   required
-                  placeholder={isTraining ? "예: 3학년 김선생님 (또는 연구부 박지민 선생님)" : "예: 3번 김지우 (또는 지우)"}
+                  placeholder={
+                    isTeacherAudience
+                      ? '예: 3학년 김선생님 (또는 박지민 선생님)'
+                      : isStudentAudience
+                      ? '예: 3번 김지우 (또는 지우)'
+                      : '예: 김지우 (또는 닉네임)'
+                  }
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  className="w-full px-5 py-3.5 rounded-2xl bg-[#F0F9FF] border-3 border-[#BAE6FD] text-base font-bold text-slate-800 placeholder:text-slate-400 focus:outline-hidden focus:border-[#0EA5E9] focus:bg-white transition-all shadow-[inset_0_2px_4px_rgba(0,0,0,0.05)]"
+                  className={`w-full px-5 py-3.5 rounded-2xl border-3 text-base font-bold text-slate-800 placeholder:text-slate-400 focus:outline-hidden focus:bg-white transition-all shadow-[inset_0_2px_4px_rgba(0,0,0,0.05)] ${currentTheme.surfaceBg} ${currentTheme.surfaceBorder} ${currentTheme.focusBorder}`}
                 />
                 <p className="text-xs text-slate-500 font-bold">
                   💡 퀴즈 출제 시에는 이름이 가려지고, 정답 확인 시 공개됩니다!
@@ -427,17 +544,17 @@ export function StudentForm({
               {/* Keywords Fields (Dynamic & User-Adjustable) */}
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="block text-sm sm:text-base font-black text-[#0369A1] flex items-center gap-1.5">
+                  <label className={`block text-sm sm:text-base font-black flex items-center gap-1.5 ${currentTheme.headingText}`}>
                     <span>
-                      {isTraining 
-                        ? `2. 나의 최근 경험 키워드 (${keywords.length}개 문항)` 
-                        : `2. 나의 ${isWinter ? '겨울방학' : '방학'} 한 줄 키워드 (${keywords.length}개 문항)`}
+                      {isTeacherAudience
+                        ? `2. 나를 소개하는 키워드 (${keywords.length}개 문항)`
+                        : `2. 나의 ${currentChapter.name} 한 줄 키워드 (${keywords.length}개 문항)`}
                     </span>
                     <span className="text-rose-500">*</span>
                   </label>
 
                   {/* Stepper controller */}
-                  <div className="flex items-center gap-1.5 bg-[#F0F9FF] px-2 py-1 rounded-xl border-2 border-[#BAE6FD] shadow-2xs">
+                  <div className={`flex items-center gap-1.5 px-2 py-1 rounded-xl border-2 shadow-2xs ${currentTheme.surfaceBg} ${currentTheme.surfaceBorder}`}>
                     <span className="text-xs font-bold text-slate-500 mr-1">문항 수:</span>
                     <button
                       type="button"
@@ -448,7 +565,7 @@ export function StudentForm({
                     >
                       <Minus className="w-3 h-3" />
                     </button>
-                    <span className="text-xs font-black text-[#0369A1] px-1 min-w-[20px] text-center">
+                    <span className={`text-xs font-black px-1 min-w-[20px] text-center ${currentTheme.headingText}`}>
                       {keywords.length}개
                     </span>
                     <button
@@ -473,9 +590,7 @@ export function StudentForm({
                       onClick={() => handleSetCount(num)}
                       className={`px-2.5 py-1 rounded-lg text-xs font-black transition-all border cursor-pointer ${
                         keywords.length === num
-                          ? isTraining
-                            ? 'bg-[#2A8255] text-white border-[#236F48] shadow-xs'
-                            : 'bg-[#0EA5E9] text-white border-[#0284C7] shadow-xs'
+                          ? `${currentTheme.tabActive} border-transparent`
                           : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                       }`}
                     >
@@ -512,7 +627,7 @@ export function StudentForm({
                         placeholder={getPlaceholder(idx)}
                         value={kw}
                         onChange={(e) => handleKeywordChange(idx, e.target.value)}
-                        className="w-full px-4 py-3 rounded-xl bg-[#F0F9FF] border-2 border-[#BAE6FD] text-sm font-bold text-slate-800 placeholder:text-slate-400 focus:outline-hidden focus:border-[#0EA5E9] focus:bg-white transition-all shadow-[inset_0_1px_2px_rgba(0,0,0,0.03)]"
+                        className={`w-full px-4 py-3 rounded-xl border-2 text-sm font-bold text-slate-800 placeholder:text-slate-400 focus:outline-hidden focus:bg-white transition-all shadow-[inset_0_1px_2px_rgba(0,0,0,0.03)] ${currentTheme.surfaceBg} ${currentTheme.surfaceBorder} ${currentTheme.focusBorder}`}
                       />
                     </div>
                   ))}
@@ -523,7 +638,7 @@ export function StudentForm({
                   <button
                     type="button"
                     onClick={handleAddKeywordSlot}
-                    className="w-full py-2.5 px-4 rounded-xl border-2 border-dashed border-[#BAE6FD] hover:border-[#0EA5E9] bg-white hover:bg-sky-50/60 text-[#0369A1] font-black text-xs sm:text-sm flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-2xs"
+                    className={`w-full py-2.5 px-4 rounded-xl border-2 border-dashed bg-white hover:opacity-90 font-black text-xs sm:text-sm flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-2xs ${currentTheme.surfaceBorder} ${currentTheme.headingText}`}
                   >
                     <Plus className="w-4 h-4" />
                     <span>문항 1개 더 추가하기 ({keywords.length}/8)</span>
@@ -532,13 +647,13 @@ export function StudentForm({
               </div>
 
               {/* Recommended Popular Tags */}
-              <div className="bg-[#F0F9FF] rounded-3xl p-4 sm:p-5 border-2 border-[#BAE6FD] space-y-2.5">
-                <div className="flex items-center gap-1.5 text-xs font-black text-[#0369A1]">
+              <div className={`rounded-3xl p-4 sm:p-5 border-2 space-y-2.5 ${currentTheme.surfaceBg} ${currentTheme.surfaceBorder}`}>
+                <div className={`flex items-center gap-1.5 text-xs font-black ${currentTheme.headingText}`}>
                   <Tag className="w-3.5 h-3.5" />
                   <span>
-                    {isTraining 
-                      ? '추천 경험 키워드 (클릭하면 바로 입력돼요!)' 
-                      : `추천 ${isWinter ? '겨울방학' : '방학'} 키워드 (클릭하면 바로 입력돼요!)`}
+                    {isTeacherAudience
+                      ? '추천 키워드 (클릭하면 바로 입력돼요!)'
+                      : `추천 ${currentChapter.name} 키워드 (클릭하면 바로 입력돼요!)`}
                   </span>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -547,7 +662,7 @@ export function StudentForm({
                       key={idx}
                       type="button"
                       onClick={() => handleAddTag(tag)}
-                      className="px-3 py-1.5 rounded-xl bg-white hover:bg-sky-50 border border-[#BAE6FD] text-xs font-bold text-[#0369A1] transition-colors shadow-xs active:scale-95 cursor-pointer"
+                      className={`px-3 py-1.5 rounded-xl bg-white hover:opacity-85 border text-xs font-bold transition-colors shadow-xs active:scale-95 cursor-pointer ${currentTheme.surfaceBorder} ${currentTheme.headingText}`}
                     >
                       {tag}
                     </button>
@@ -560,12 +675,14 @@ export function StudentForm({
                 id="submit-keywords-button"
                 type="submit"
                 disabled={isSubmitting}
-                className={`w-full py-4 px-6 rounded-2xl text-white font-black text-lg sm:text-xl transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 ${currentTheme.buttonActive}`}
+                className={`w-full py-4 px-6 rounded-2xl font-black text-lg sm:text-xl transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 ${currentTheme.buttonActive}`}
               >
                 <Send className="w-5 h-5" />
                 <span>
-                  {isSubmitting 
-                    ? (isTraining ? '연수 진행 화면으로 전송 중...' : '선생님 화면으로 전송 중...') 
+                  {isSubmitting
+                    ? isTeacherAudience
+                      ? '연수 진행 화면으로 전송 중...'
+                      : '진행자 화면으로 전송 중...'
                     : `${currentChapter.name} 키워드 제출하기! ${currentChapter.emoji}`}
                 </span>
               </button>
